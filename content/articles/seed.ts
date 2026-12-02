@@ -13,6 +13,7 @@ import { card as angerVeil } from "./melissa/anger-is-a-veil-emotion";
 import { card as crisisTraining } from "./lyall/crisis-management-training";
 import { card as socialMediaCrisis } from "./lyall/social-media-crisis-management";
 import { card as crisisCourse } from "./lyall/crisis-communication-course";
+import { card as crisisPlan } from "./lyall/crisis-communication-plan";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Seed articles
@@ -59,6 +60,21 @@ function melissaArticle(
 }
 
 export const seedArticles: Article[] = [
+  {
+    slug: crisisPlan.slug,
+    title: crisisPlan.title,
+    summary: crisisPlan.summary,
+    category: "Crisis",
+    heroImage: "/images/articles/crisis-communication-plan.jpg",
+    heroImageAlt: crisisPlan.heroImageAlt,
+    author: lyallMercer,
+    publishedAt: "2026-12-03",
+    readTimeMinutes: crisisPlan.readTimeMinutes,
+    featured: false,
+    tags: [...crisisPlan.tags],
+    relatedPrograms: ["/crisis-masterclass", "/crisis-media-training"],
+    seo: { title: crisisPlan.seoTitle, description: crisisPlan.seoDescription },
+  },
   {
     slug: crisisCourse.slug,
     title: crisisCourse.title,
