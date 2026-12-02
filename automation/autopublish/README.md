@@ -51,7 +51,16 @@ python3 autopublish.py publish <studio-slug> --force # rebuild a live one, reset
 python3 autopublish.py pause "reason"          # stops the cron runs
 python3 autopublish.py resume
 python3 autopublish.py verbatim <approved.html> <content.tsx>
+python3 autopublish.py notify <studio-slug>         # resend the Live email and Telegram
 ```
+
+The page title it checks for is the `<h1>` of the approved HTML, not the
+title in the studio's `content/articles.json`: reviewers can edit the headline
+(Mark did on the plan blog, 2 Dec 2026), and that list is not updated.
+
+Every request carries a `User-Agent`. Resend sits behind Cloudflare, which
+answers Python's default agent with `403 error code: 1010`; on 3 Dec 2026 that
+silently dropped the first three Live emails.
 
 Run logs: `/opt/data/mpp-autopublish/runs/<time>-<slug>/` (prompt, agent log,
 result.json, verbatim.json, build.log). Main log:

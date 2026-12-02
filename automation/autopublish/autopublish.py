@@ -132,7 +132,9 @@ def mask(text: str) -> str:
 
 def http(method: str, url: str, *, headers: dict | None = None, body: bytes | None = None,
          timeout: int = 60) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    # Resend sits behind Cloudflare, which refuses Python's default user agent (error 1010).
+    headers = {"User-Agent": "mpp-autopublish/1.0", **(headers or {})}
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
@@ -502,6 +504,12 @@ def wait_live(url: str, title: str, minutes: int = 20) -> None:
 
 # ── publish one ─────────────────────────────────────────────────────────────
 
+def approved_headline(approved_html: str) -> str:
+    """The headline as approved. Reviewers can edit it, so the studio's article list can be stale."""
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", approved_html, re.S | re.I)
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m.group(1)))).strip() if m else ""
+
+
 def finish(slug: str, rec: dict, state: dict, *, minutes: int) -> None:
     """The page is pushed: wait for it to load, record liveUrl, tell Alex and Hannah."""
     st = state[slug]
@@ -511,7 +519,11 @@ def finish(slug: str, rec: dict, state: dict, *, minutes: int) -> None:
     st.update({"status": "published", "at": now_iso(), "error": None, "studioUpdated": written})
     save_state(state)
     log(f"{slug}: live at {live_url} (commit {commit[:8]})")
+    live_notice(slug, rec, st)
 
+
+def live_notice(slug: str, rec: dict, st: dict) -> None:
+    title, live_url, commit, written = st["title"], st["liveUrl"], st["commit"], st.get("studioUpdated")
     misses = "".join(f"<li>{esc(m)}</li>" for m in st.get("missing") or [])
     changed = "".join(f"<li>{esc(str(c))}</li>" for c in st.get("changedWords") or [])
     email(f"Live: {title}", (
@@ -549,6 +561,7 @@ def publish(slug: str, rec: dict, why: str, title: str, state: dict, *, dry: boo
             raise RuntimeError(f"the studio has no public/articles/{slug}.html")
         approved_html = got[0]
         (run_dir / "approved.html").write_text(approved_html)
+        title = approved_headline(approved_html) or title
         prepare_site()
         existing = existing_files(slug)
         prompt = build_prompt(slug, title, rec, why, run_dir, existing)
@@ -776,6 +789,18 @@ def cmd_verbatim(args) -> int:
     return 0
 
 
+def cmd_notify(args) -> int:
+    """Send the Live email and Telegram again for a published blog."""
+    reviews, _sha, _approvers, _titles = studio()
+    st = load_state().get(args.slug)
+    if not st or st.get("status") != "published":
+        print(f"{args.slug} is not published by the auto-publisher")
+        return 1
+    live_notice(args.slug, reviews.get(args.slug) or {"approvedAt": st["approvedAt"]}, st)
+    log(f"{args.slug}: Live notice sent again")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -792,9 +817,12 @@ def main() -> int:
     p = sub.add_parser("verbatim", help="check a content file against approved HTML")
     p.add_argument("html")
     p.add_argument("content")
+    p = sub.add_parser("notify", help="send the Live email and Telegram again for a published blog")
+    p.add_argument("slug")
     args = ap.parse_args()
-    if args.cmd in ("status", "verbatim", "pause", "resume"):
-        return {"status": cmd_status, "verbatim": cmd_verbatim, "pause": cmd_pause, "resume": cmd_resume}[args.cmd](args)
+    if args.cmd in ("status", "verbatim", "pause", "resume", "notify"):
+        return {"status": cmd_status, "verbatim": cmd_verbatim, "pause": cmd_pause, "resume": cmd_resume,
+                "notify": cmd_notify}[args.cmd](args)
     DATA.mkdir(parents=True, exist_ok=True)
     with LOCK.open("w") as fh:
         try:
