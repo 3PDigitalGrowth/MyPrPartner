@@ -1,0 +1,73 @@
+# Auto-publisher: studio-approved blogs to myprpartner.com
+
+Built 2 Dec 2026 on Alex's go. Before this, an approval in the content studio
+(my-pr-partner-content-studio) only emailed Alex and Hannah, and someone built
+the blog into this site by hand. Two approvals from 1 and 2 Dec sat unpublished
+because nobody picked them up.
+
+## What happens now
+
+1. A reviewer approves a blog in the studio.
+2. If the approval came through the personal link of someone on the studio's
+   auto-publish list (`content/publish-settings.json` there, Lyall only at
+   first), it is cleared. Anyone else's approval, or one made through the
+   shared link, waits: the approval email carries a signed **Publish it**
+   button for 3P, and the daily "Approved but not live" reminder repeats it.
+3. Every 15 minutes the publisher on the VPS (`autopublish.py tick`) takes the
+   oldest cleared blog with no `liveUrl` and:
+   - refreshes its own clone of this repo (`/opt/data/mpp-autopublish/site`,
+     `npm ci` only when the lockfile changes);
+   - runs headless Claude Code (Opus, on the Claude subscription) with
+     `agent_prompt.md`: build `content/articles/lyall/<slug>.tsx` from the
+     approved HTML word for word, link it into the site, make the hero image
+     through the Higgsfield proxy (`hero.py`), register it in `registry.ts`
+     and `seed.ts`;
+   - checks the agent's work: only `content/articles/` and
+     `public/images/articles/` changed, the article is registered, the hero
+     exists, at least 92% of the approved sentences appear word for word
+     (`verbatim_report`), and `next build` passes;
+   - commits and pushes to main (Vercel deploys), waits until
+     `https://myprpartner.com/articles/<slug>` loads with the title, writes
+     `liveUrl`, `publishedAt` and `publishedCommit` into the studio's
+     `content/reviews.json`;
+   - emails Alex and Hannah the link (with the word-for-word score and any
+     sentences it could not match) and sends a Telegram.
+4. A failure emails and Telegrams the reason, resets the clone and tries once
+   more an hour later; after two failures it stops for that approval. A page
+   that was pushed but is slow to load is only re-checked, never rebuilt.
+5. A re-approval (new edits) drops `liveUrl` in the studio, so the page is
+   rebuilt from the new text the same way.
+
+At most four blogs a day. One at a time (lock file).
+
+## Commands (on the VPS, as hermes)
+
+```bash
+cd /opt/data/tools/mpp_autopublish
+export HOME=/opt/data/home
+python3 autopublish.py status                  # approved, held, live, failed
+python3 autopublish.py publish <studio-slug> --ok   # publish a held one now, on 3P's say-so
+python3 autopublish.py publish <studio-slug> --force # rebuild a live one, reset attempts
+python3 autopublish.py pause "reason"          # stops the cron runs
+python3 autopublish.py resume
+python3 autopublish.py verbatim <approved.html> <content.tsx>
+```
+
+Run logs: `/opt/data/mpp-autopublish/runs/<time>-<slug>/` (prompt, agent log,
+result.json, verbatim.json, build.log). Main log:
+`/opt/data/logs/mpp-autopublish.log`. State: `/opt/data/mpp-autopublish/state.json`.
+
+## Deploy
+
+Source lives here; the live copy is `/opt/data/tools/mpp_autopublish/` in the
+hermes container. Copy the three files across with
+`~/.claude/tools/vps_put.py` to `/docker/hermes-agent-hlwg/data/tools/mpp_autopublish/`
+and `chown hermes:hermes`. Host cron: `/etc/cron.d/mpp_autopublish` (every 15
+minutes, through `agent_cron_wrap.sh` and `flock`).
+
+## Who publishes by itself
+
+Edit `content/publish-settings.json` in the studio repo (`autoPublishApprovers`,
+names as in `content/reviewers.json`). Approvals only carry a name when the
+reviewer used their personal link (`/r/<token>`); the shared link never
+publishes by itself.
