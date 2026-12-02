@@ -63,7 +63,17 @@ Source lives here; the live copy is `/opt/data/tools/mpp_autopublish/` in the
 hermes container. Copy the three files across with
 `~/.claude/tools/vps_put.py` to `/docker/hermes-agent-hlwg/data/tools/mpp_autopublish/`
 and `chown hermes:hermes`. Host cron: `/etc/cron.d/mpp_autopublish` (every 15
-minutes, through `agent_cron_wrap.sh` and `flock`).
+minutes, through `agent_cron_wrap.sh` and `flock`):
+
+```
+*/15 * * * * root /usr/local/bin/agent_cron_wrap.sh mpp_autopublish /usr/bin/flock -n -E 0 /run/mpp_autopublish.lock /usr/bin/docker exec -u hermes hermes-agent-hlwg-hermes-agent-1 bash -lc "export HOME=/opt/data/home; cd /opt/data/tools/mpp_autopublish && python3 autopublish.py tick" >> /var/log/mpp_autopublish.log 2>&1
+```
+
+The file must end with a newline. Without one, cron ignores the whole file
+("Missing newline before EOF" in syslog): the first install on 2 Dec 2026 never
+ran until it was fixed at 8:10am on 3 Dec. Check with
+`grep mpp_autopublish /var/log/syslog` and the heartbeat line in G.Ads-Agent
+`logs/cron_heartbeats.jsonl`.
 
 ## Who publishes by itself
 
