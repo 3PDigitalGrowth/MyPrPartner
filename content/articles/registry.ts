@@ -11,6 +11,7 @@ import { doc as fourLevels } from "./melissa/four-levels-of-safety-crisis-leader
 import { doc as angerVeil } from "./melissa/anger-is-a-veil-emotion";
 import { doc as crisisTraining } from "./lyall/crisis-management-training";
 import { doc as socialMediaCrisis } from "./lyall/social-media-crisis-management";
+import { doc as crisisCourse } from "./lyall/crisis-communication-course";
 
 /**
  * Slug -> body document. Card metadata for the same slugs lives in seed.ts.
@@ -23,6 +24,7 @@ import { doc as socialMediaCrisis } from "./lyall/social-media-crisis-management
  * studio's daily publish check keeps emailing.
  */
 export const articleRegistry: Record<string, ArticleDoc> = {
+  [crisisCourse.slug]: crisisCourse,
   [socialMediaCrisis.slug]: socialMediaCrisis,
   [crisisTraining.slug]: crisisTraining,
   [highStakesFormula.slug]: highStakesFormula,

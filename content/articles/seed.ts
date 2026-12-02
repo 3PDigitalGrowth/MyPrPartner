@@ -12,6 +12,7 @@ import { card as fourLevels } from "./melissa/four-levels-of-safety-crisis-leade
 import { card as angerVeil } from "./melissa/anger-is-a-veil-emotion";
 import { card as crisisTraining } from "./lyall/crisis-management-training";
 import { card as socialMediaCrisis } from "./lyall/social-media-crisis-management";
+import { card as crisisCourse } from "./lyall/crisis-communication-course";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Seed articles
@@ -58,6 +59,21 @@ function melissaArticle(
 }
 
 export const seedArticles: Article[] = [
+  {
+    slug: crisisCourse.slug,
+    title: crisisCourse.title,
+    summary: crisisCourse.summary,
+    category: "Crisis",
+    heroImage: "/images/articles/crisis-communication-course.jpg",
+    heroImageAlt: crisisCourse.heroImageAlt,
+    author: lyallMercer,
+    publishedAt: "2026-12-03",
+    readTimeMinutes: crisisCourse.readTimeMinutes,
+    featured: false,
+    tags: [...crisisCourse.tags],
+    relatedPrograms: ["/crisis-masterclass", "/crisis-media-training"],
+    seo: { title: crisisCourse.seoTitle, description: crisisCourse.seoDescription },
+  },
   {
     slug: socialMediaCrisis.slug,
     title: socialMediaCrisis.title,
