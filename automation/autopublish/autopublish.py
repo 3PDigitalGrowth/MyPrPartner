@@ -35,6 +35,22 @@ Publishing one blog:
 Two attempts per approval, then it stops and says so. At most DAILY_CAP blogs a
 day. A re-approval (new edits) drops liveUrl in the studio, so the page is
 updated the same way.
+
+Social posts (Alex, 3 Dec 2026: "the social posts just need to be generated
+once the blog is approved and sent to hannah"). Every tick also looks for a week
+in the studio's content/review-weeks.json whose blog is approved and live but
+has no socialSet. For each (two a tick at most):
+  1. clone of the studio at /opt/data/mpp-autopublish/studio
+  2. headless Claude Code writes the week's set in public/social/posts.js from
+     the approved article (social_prompt.md), or rewrites a set written from
+     the draft, linking the live URL
+  3. checks (social_check.js): five days, three platforms, dates, headline,
+     link, images exist, no dashes, nothing else in the file changed
+  4. sets socialSet in review-weeks.json, commits and pushes the studio
+  5. emails Hannah and Alex the 15 posts and the review page link
+Dates: the week the plan names, or the next Monday-to-Friday no other set holds
+(skipping the Christmas to New Year weeks).
+  social [<studio slug>] [--dry-run]   run that step now
 """
 from __future__ import annotations
 
@@ -59,6 +75,7 @@ from zoneinfo import ZoneInfo
 TOOL = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("MPP_AP_DATA", "/opt/data/mpp-autopublish"))
 SITE = DATA / "site"
+STUDIO = DATA / "studio"
 RUNS = DATA / "runs"
 STATE = DATA / "state.json"
 PAUSE = DATA / "PAUSED"
@@ -345,7 +362,7 @@ def tokens() -> list[str]:
     return [ENV[k] for k in TOKEN_KEYS if ENV.get(k)]
 
 
-def run_agent(prompt: str, log_path: Path) -> None:
+def run_agent(prompt: str, log_path: Path, cwd: Path = SITE) -> None:
     toks = tokens()
     if not toks:
         raise RuntimeError("no Claude subscription token on the VPS (CLAUDE_CODE_OAUTH_TOKEN in /opt/data/.env)")
@@ -355,7 +372,7 @@ def run_agent(prompt: str, log_path: Path) -> None:
         cmd = ["claude", "-p", prompt, "--model", MODEL, "--dangerously-skip-permissions", "--max-turns", "250"]
         with log_path.open("w") as fh:
             try:
-                rc = subprocess.run(cmd, cwd=SITE, stdout=fh, stderr=subprocess.STDOUT, env=env,
+                rc = subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT, env=env,
                                     timeout=75 * 60).returncode
             except subprocess.TimeoutExpired:
                 raise RuntimeError(f"the build agent ran past 75 minutes (log {log_path})")
@@ -674,6 +691,320 @@ def publish(slug: str, rec: dict, why: str, title: str, state: dict, *, dry: boo
         raise
 
 
+# ── social posts ────────────────────────────────────────────────────────────
+
+POSTS = STUDIO / "public/social/posts.js"
+SOCIAL_MAX_ATTEMPTS = 2
+SOCIAL_PER_TICK = 2
+DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+MONTHS = {m: i for i, m in enumerate(("January", "February", "March", "April", "May", "June", "July", "August",
+                                      "September", "October", "November", "December"), 1)}
+
+
+def studio_repo_url() -> str:
+    return f"https://x-access-token:{ENV['GITHUB_TOKEN']}@github.com/{STUDIO_REPO}.git"
+
+
+def prepare_studio() -> None:
+    if not (STUDIO / ".git").exists():
+        STUDIO.parent.mkdir(parents=True, exist_ok=True)
+        run(["git", "clone", "--depth", "20", studio_repo_url(), str(STUDIO)], timeout=600)
+    run(["git", "remote", "set-url", "origin", studio_repo_url()], cwd=STUDIO)
+    run(["git", "fetch", "--depth", "20", "origin", "main"], cwd=STUDIO, timeout=300)
+    run(["git", "checkout", "-q", "-B", "main", "origin/main"], cwd=STUDIO)
+    run(["git", "reset", "-q", "--hard", "origin/main"], cwd=STUDIO)
+    run(["git", "clean", "-q", "-fd"], cwd=STUDIO)
+    run(["git", "config", "user.name", COMMIT_NAME], cwd=STUDIO)
+    run(["git", "config", "user.email", COMMIT_EMAIL], cwd=STUDIO)
+
+
+def reset_studio() -> None:
+    try:
+        run(["git", "reset", "-q", "--hard", "origin/main"], cwd=STUDIO, check=False)
+        run(["git", "clean", "-q", "-fd"], cwd=STUDIO, check=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def node_check(*args: str) -> tuple[int, str]:
+    res = subprocess.run(["node", str(TOOL / "social_check.js"), *args], cwd=STUDIO, capture_output=True,
+                         text=True, timeout=60)
+    return res.returncode, res.stdout + (res.stderr if res.returncode else "")
+
+
+def sets_js(mode: str, *rest: str):
+    rc, out = node_check(mode, str(POSTS), *rest)
+    if rc != 0:
+        raise RuntimeError(f"social_check.js {mode} failed: {out[-800:]}")
+    return json.loads(out)
+
+
+def week_dates(monday: dt.date) -> tuple[str, list[str]]:
+    """("Mon 14 to Fri 18 December", ["Monday 14 December", ...])."""
+    friday = monday + dt.timedelta(days=4)
+    days = [f"{DAY_NAMES[i]} {(monday + dt.timedelta(days=i)).day} {(monday + dt.timedelta(days=i)):%B}"
+            for i in range(5)]
+    if monday.month == friday.month:
+        return f"Mon {monday.day} to Fri {friday.day} {friday:%B}", days
+    return f"Mon {monday.day} {monday:%B} to Fri {friday.day} {friday:%B}", days
+
+
+def set_monday(dates: str, near: dt.date) -> dt.date | None:
+    """The Monday a set's `dates` text names ("Mon 7 to Fri 11 December"), in the year nearest `near`."""
+    m = re.match(r"Mon (\d{1,2})(?: ([A-Z][a-z]+))? to Fri (\d{1,2}) ([A-Z][a-z]+)", dates or "")
+    month = MONTHS.get((m.group(2) or m.group(4))) if m else None
+    if not month:
+        return None
+    best = None
+    for year in (near.year - 1, near.year, near.year + 1):
+        try:
+            d = dt.date(year, month, int(m.group(1)))
+        except ValueError:
+            continue
+        if best is None or abs((d - near).days) < abs((best - near).days):
+            best = d
+    return best
+
+
+def quiet_week(monday: dt.date) -> bool:
+    """No posts between Christmas and New Year."""
+    return (monday.month == 12 and monday.day >= 19) or (monday.month == 1 and monday.day <= 3)
+
+
+def pick_monday(planned: dt.date, taken: dict) -> tuple[dt.date, list[str]]:
+    """The planned week, or the next Monday-to-Friday that has not started, is not held by another set
+    and is not the Christmas break. Also says why it moved."""
+    today = dt.datetime.now(BRISBANE).date()
+    next_monday = today if today.weekday() == 0 else today + dt.timedelta(days=7 - today.weekday())
+    monday, why = planned, []
+    if monday < next_monday:
+        why.append(f"the week of {monday:%-d %B} had already started")
+        monday = next_monday
+    while monday in taken or quiet_week(monday):
+        why.append(f"the week of {monday:%-d %B} " + (f"already has the {taken[monday]} posts" if monday in taken
+                                                       else "is the Christmas break"))
+        monday += dt.timedelta(days=7)
+    return monday, why
+
+
+def social_prompt(values: dict) -> str:
+    text = (TOOL / "social_prompt.md").read_text()
+    for k, v in values.items():
+        text = text.replace("{{" + k + "}}", v)
+    return text
+
+
+def card_text(slide: dict) -> str:
+    raw = slide.get("text") or ", ".join(slide.get("items") or [])
+    if slide.get("title"):
+        raw = f"{slide['title']}: {raw}"
+    return re.sub(r"\[\[|\]\]|\*\*", "", raw).replace("\n", " ")
+
+
+def social_notice(label: str, rec: dict, st: dict, the_set: dict, live: str) -> None:
+    who = rec.get("reviewedBy") or "the client"
+    review = f"{STUDIO_URL}/social#{st['setId']}"
+    moved = (f"<p>Planned for the week of {esc(st['planned'])}; moved to {esc(st['dates'])} because "
+             f"{esc('; '.join(st['moved']))}.</p>") if st.get("moved") else ""
+    days = ""
+    for d in the_set.get("days") or []:
+        days += (f'<h3 style="margin:24px 0 4px;color:#103f6b;font-size:17px">{esc(d.get("day", ""))}: '
+                 f'{esc(d.get("theme", ""))}</h3><p style="font-size:13px;color:#5b7ea1;margin:0 0 8px">Cards: '
+                 f'{esc(" / ".join(card_text(s) for s in d.get("slides") or []))}</p>')
+        for key, name in (("linkedin", "LinkedIn"), ("facebook", "Facebook"), ("instagram", "Instagram")):
+            text = ((d.get("posts") or {}).get(key) or {}).get("text", "").replace("→", f"→ {live}")
+            days += (f'<p style="margin:10px 0 2px"><strong>{name}</strong></p><div style="white-space:pre-wrap;'
+                     f'background:#f3f4f6;padding:10px;font-size:14px">{esc(text)}</div>')
+    email(f"Social posts ready: {label}, {st['dates']}", (
+        f'<h1 style="font-size:22px;color:#103f6b">{esc(label)}: {esc(st["dates"])}</h1>'
+        f'<p>{esc(st["headline"])} was approved by {esc(who)} and is live: <a href="{live}">{live}</a></p>'
+        f"<p>The 15 posts for it are below, ready to schedule, with the link to the live article. They are also "
+        f'on the review site for Lyall, Barbara and Mark: <a href="{review}">{review}</a></p>' + moved + days
+        + f'<p style="font-size:13px;margin-top:24px"><a href="https://github.com/{STUDIO_REPO}/commit/'
+          f'{st["commit"]}">The commit</a></p>'))
+    telegram(f"[My PR Partner] Social posts ready: {label}, {st['dates']}\n{review}")
+
+
+def social_candidates(weeks: list, reviews: dict, only: str | None) -> list:
+    out = []
+    for w in weeks:
+        art = w.get("article")
+        rec = reviews.get(art) or {}
+        if only and art != only:
+            continue
+        if w.get("socialSet") or rec.get("status") != "approved" or not rec.get("liveUrl"):
+            continue
+        out.append(w)
+    return out
+
+
+def social_one(week: dict, rec: dict, st: dict, state: dict, active: set, *, dry: bool) -> None:
+    """`active`: set ids already on the plan (a week's socialSet). Only those hold a week; a set written ahead
+    from a draft does not."""
+    art, label = week["article"], week.get("label") or week["article"]
+    st.update({"status": "running", "attempts": st.get("attempts", 0) + 1, "at": now_iso()})
+    if not dry:
+        save_state(state)
+    run_dir = RUNS / f"{dt.datetime.now(BRISBANE):%Y%m%d-%H%M%S}-social-{art}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log(f"{art}: writing social posts ({label}), attempt {st['attempts']}, run {run_dir}")
+    try:
+        prepare_studio()
+        sets = sets_js("list")
+        ids = [s["id"] for s in sets]
+        held = re.search(r"\b(w\d+)\b", week.get("socialHeld") or "")
+        numbers = [int(i[1:]) for i in ids if re.fullmatch(r"w\d+", i)]
+        set_id = held.group(1) if held else f"w{max(numbers or [0]) + 1}"
+        planned = dt.date.fromisoformat(week["weekOf"])
+        taken = {}
+        for s in sets:
+            d = set_monday(s.get("dates") or "", planned) if s["id"] != set_id and s["id"] in active else None
+            if d:
+                taken[d] = s.get("label") or s["id"]
+        monday, moved = pick_monday(planned, taken)
+        dates, days = week_dates(monday)
+        approved = STUDIO / f"public/articles/{art}.html"
+        if not approved.is_file():
+            raise RuntimeError(f"the studio has no public/articles/{art}.html")
+        headline = approved_headline(approved.read_text()) or label
+        live = rec["liveUrl"].rstrip("/")
+        spec = {"link": re.sub(r"^https?://", "", live), "dates": dates, "days": days, "blog": headline}
+        spec_path = run_dir / "spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2))
+        before = sets_js("others", set_id)
+        exists = set_id in ids
+        prompt = social_prompt({
+            "SET_ID": set_id, "LABEL": label, "DATES": dates, "HEADLINE": headline,
+            "APPROVED_BY": rec.get("reviewedBy") or "the client", "LIVE_URL": live, "LINK": spec["link"],
+            "DAYS": "\n".join(f"  - `{d}`" for d in days), "APPROVED_HTML": str(approved),
+            "RESULT": str(run_dir / "result.json"),
+            "CHECK_CMD": f"node {TOOL / 'social_check.js'} check public/social/posts.js {set_id} {spec_path} "
+                         f"public/social/assets",
+            "EXISTS": (f"Set `{set_id}` already exists. It was written from the draft, before the client edited and "
+                       f"approved the article, so rewrite it against the approved text: keep posts and cards that "
+                       f"still match it, change anything the approved article changed, dropped or now says "
+                       f"differently, and move it to the dates below.") if exists else
+                      (f"There is no set `{set_id}` yet. Add it to the end of the WEEKS array."),
+        })
+        (run_dir / "prompt.md").write_text(prompt)
+        run_agent(prompt, run_dir / "agent.log", cwd=STUDIO)
+
+        try:
+            result = json.loads((run_dir / "result.json").read_text())
+        except (OSError, ValueError):
+            raise RuntimeError("the social agent finished without writing result.json")
+        if result.get("status") != "ok":
+            raise RuntimeError(f"the social agent gave up: {result.get('reason') or 'no reason given'}")
+        changed = [line[3:].strip() for line in run(["git", "status", "--porcelain"], cwd=STUDIO).splitlines()
+                   if line.strip()]
+        if changed != ["public/social/posts.js"]:
+            raise RuntimeError(f"the social agent changed {', '.join(changed) or 'nothing'}; only "
+                               "public/social/posts.js may change")
+        rc, problems = node_check("check", str(POSTS), set_id, str(spec_path), str(STUDIO / "public/social/assets"))
+        if rc != 0:
+            raise RuntimeError("the new set fails its checks:\n" + problems[-1500:])
+        if sets_js("others", set_id) != before:
+            raise RuntimeError("the social agent changed other weeks' sets")
+        the_set = sets_js("get", set_id)
+        (run_dir / "set.json").write_text(json.dumps(the_set, indent=2, ensure_ascii=False))
+        if dry:
+            (run_dir / "diff.patch").write_text(run(["git", "diff"], cwd=STUDIO))
+            log(f"{art}: social DRY RUN passed ({set_id}, {dates}); nothing pushed. Files in {run_dir}")
+            reset_studio()
+            active.add(set_id)  # so a second dry run in the same pass sees this week as held
+            return
+
+        plan_file = STUDIO / "content/review-weeks.json"
+        with plan_file.open(newline="") as fh:
+            raw = fh.read()
+        plan = json.loads(raw)
+        for w in plan.get("weeks") or []:
+            if w.get("article") == art and w.get("weekOf") == week["weekOf"]:
+                w["socialSet"] = set_id
+                w.pop("socialHeld", None)
+        out = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
+        with plan_file.open("w", newline="") as fh:
+            fh.write(out.replace("\n", "\r\n") if "\r\n" in raw else out)
+        run(["git", "add", "public/social/posts.js", "content/review-weeks.json"], cwd=STUDIO)
+        verb = "rewrite" if exists else "add"
+        run(["git", "commit", "-q", "-m",
+             f"social: {verb} {set_id} for \"{headline}\" ({dates}) (auto-publisher)\n\n"
+             f"The blog was approved by {rec.get('reviewedBy') or 'the client'} and is live at {live}.\n"
+             f"{result.get('summary', '').strip()}\n{result.get('rewrote', '').strip()}\n"], cwd=STUDIO)
+        for _ in range(3):
+            rc, push = run_rc(["git", "push", "origin", "HEAD:main"], cwd=STUDIO, timeout=300)
+            if rc == 0:
+                break
+            run(["git", "pull", "-q", "--rebase", "origin", "main"], cwd=STUDIO, timeout=300)
+        else:
+            raise RuntimeError("git push to the studio was rejected three times:\n" + push[-800:])
+        commit = run(["git", "rev-parse", "HEAD"], cwd=STUDIO).strip()
+        st.update({"status": "done", "setId": set_id, "dates": dates, "planned": f"{planned:%-d %B}",
+                   "moved": moved, "headline": headline, "commit": commit, "at": now_iso(), "error": None,
+                   "runDir": str(run_dir)})
+        save_state(state)
+        active.add(set_id)
+        log(f"{art}: social set {set_id} ({dates}) is on the studio, commit {commit[:8]}")
+        social_notice(label, rec, st, the_set, live)
+    except Exception as exc:  # noqa: BLE001
+        reason = mask(str(exc))
+        log(f"{art}: social FAILED: {reason[:500]}")
+        reset_studio()
+        if dry:
+            raise
+        final = st.get("attempts", 1) >= SOCIAL_MAX_ATTEMPTS
+        st.update({"status": "gave_up" if final else "failed", "error": reason[:2000], "at": now_iso()})
+        save_state(state)
+        nxt = ("It won't try again on its own. Fix the cause, then run "
+               f"<code>autopublish.py social {esc(art)}</code> on the VPS.") if final else (
+            f"It tries once more in about {RETRY_AFTER_MIN} minutes.")
+        email(f"Social posts not made: {label}", (
+            f'<h1 style="font-size:22px;color:#103f6b">{esc(label)}</h1>'
+            f"<p>The blog is live, but the auto-publisher could not write its social posts (attempt "
+            f"{st['attempts']} of {SOCIAL_MAX_ATTEMPTS}). Nothing was changed on the review site.</p>"
+            f'<pre style="white-space:pre-wrap;font-size:12px;background:#f3f4f6;padding:10px">{esc(reason[:2500])}'
+            f"</pre><p>{nxt}</p><p style=\"font-size:13px\">Run folder on the VPS: <code>{run_dir}</code></p>"))
+        telegram(f"[My PR Partner] Social posts not made: {label}\n{reason[:600]}")
+        raise
+
+
+def social_pass(only: str | None = None, *, dry: bool = False, limit: int = SOCIAL_PER_TICK) -> int:
+    got = gh_file(STUDIO_REPO, "content/review-weeks.json")
+    revs = gh_file(STUDIO_REPO, "content/reviews.json")
+    if not got or not revs:
+        return 0
+    weeks, reviews = json.loads(got[0]).get("weeks") or [], json.loads(revs[0])
+    state = load_state()
+    social = state.setdefault("_social", {})
+    active = {w["socialSet"] for w in weeks if w.get("socialSet")}
+    done = 0
+    for week in social_candidates(weeks, reviews, only):
+        if done >= limit:
+            break
+        art = week["article"]
+        rec = reviews[art]
+        st = social.get(art) or {}
+        if st.get("approvedAt") != rec["approvedAt"]:
+            st = {"approvedAt": rec["approvedAt"], "attempts": 0}
+        if not only and not dry:
+            if st.get("status") == "gave_up":  # "running" here means a run died; the lock rules out a live one
+                continue
+            if st.get("status") == "failed" and st.get("at"):
+                age = time.time() - dt.datetime.fromisoformat(st["at"].replace("Z", "+00:00")).timestamp()
+                if age < RETRY_AFTER_MIN * 60:
+                    continue
+        if dry:
+            state = {"_social": {}}
+        state["_social"][art] = st
+        try:
+            social_one(week, rec, st, state, active, dry=dry)
+        except Exception:  # noqa: BLE001
+            if dry:
+                return -1
+        done += 1
+    return done
+
+
 # ── commands ────────────────────────────────────────────────────────────────
 
 def published_today(state: dict) -> int:
@@ -690,6 +1021,23 @@ def cmd_tick(_args) -> int:
     if PAUSE.exists():
         log(f"paused: {PAUSE.read_text().strip()[:200]}")
         return 0
+    blog_tick()
+    try:
+        social_pass()
+    except Exception as exc:  # noqa: BLE001
+        log(f"social pass failed: {mask(str(exc))[:300]}")
+    return 0
+
+
+def cmd_social(args) -> int:
+    n = social_pass(args.slug, dry=args.dry_run, limit=5 if args.slug is None else 1)
+    if n == 0:
+        print("nothing to do: no approved, live blog whose week has no social set" +
+              (f" for {args.slug}" if args.slug else ""))
+    return 1 if n < 0 else 0
+
+
+def blog_tick() -> int:
     reviews, _sha, approvers, titles = studio()
     state = load_state()
     todo = []
@@ -765,6 +1113,9 @@ def cmd_status(_args) -> int:
         else:
             where = f"held: approved by {rec.get('reviewedBy') or 'shared link'}, waiting for 3P's OK"
         print(f"- {titles.get(slug, slug)} [{slug}] approved {brisbane(rec['approvedAt'])}: {where}")
+    for art, st in (state.get("_social") or {}).items():
+        print(f"- social for [{art}]: {st.get('status')}" + (f" {st.get('setId')} {st.get('dates')}" if st.get("setId")
+              else "") + (f": {str(st.get('error'))[:120]}" if st.get("error") else ""))
     return 0
 
 
@@ -819,6 +1170,9 @@ def main() -> int:
     p.add_argument("content")
     p = sub.add_parser("notify", help="send the Live email and Telegram again for a published blog")
     p.add_argument("slug")
+    p = sub.add_parser("social", help="write the social set for approved, live blogs that have none")
+    p.add_argument("slug", nargs="?")
+    p.add_argument("--dry-run", action="store_true", help="write and check the set, push nothing, email no one")
     args = ap.parse_args()
     if args.cmd in ("status", "verbatim", "pause", "resume", "notify"):
         return {"status": cmd_status, "verbatim": cmd_verbatim, "pause": cmd_pause, "resume": cmd_resume,
@@ -830,7 +1184,7 @@ def main() -> int:
         except BlockingIOError:
             log("another run holds the lock; skipping")
             return 0
-        return cmd_tick(args) if args.cmd == "tick" else cmd_publish(args)
+        return {"tick": cmd_tick, "publish": cmd_publish, "social": cmd_social}[args.cmd](args)
 
 
 if __name__ == "__main__":
