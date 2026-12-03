@@ -140,6 +140,25 @@ const nextConfig = {
       // Standalone video page had no equivalent in the rebuild.
       { source: "/video", destination: "/", permanent: true },
 
+      // Articles whose content-studio slug differs from the page slug. Social
+      // posts and review emails written from the studio linked the studio slug
+      // (3 Dec 2026: all three 404'd).
+      {
+        source: "/articles/social-media-crisis-management-australia",
+        destination: "/articles/social-media-crisis-management",
+        permanent: true,
+      },
+      {
+        source: "/articles/how-to-choose-a-crisis-communication-course",
+        destination: "/articles/crisis-communication-course",
+        permanent: true,
+      },
+      {
+        source: "/articles/crisis-communication-plan-guide",
+        destination: "/articles/crisis-communication-plan",
+        permanent: true,
+      },
+
       // Member area lives on Kajabi, not here. /members/* was the old
       // logged-in course area (53 GA4 views on the crisis masterclass path
       // alone), so send those people to the course login rather than the
